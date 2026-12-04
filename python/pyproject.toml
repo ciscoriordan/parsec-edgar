@@ -26,6 +26,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
+Homepage = "https://pars.ec/"
 Repository = "https://github.com/ciscoriordan/parsec-edgar"
 Issues = "https://github.com/ciscoriordan/parsec-edgar/issues"
 

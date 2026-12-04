@@ -14,7 +14,9 @@ Fast SEC EDGAR client and filing parser written in Rust, with Python bindings an
 - Split 10-K, 10-Q, 8-K, 10-KSB and 10-QSB filings into Item sections (Item 1A Risk Factors, Item 7 MD&A, 8-K Item 2.02, and so on)
 - Stays within the SEC fair-access limit (8 requests per second by default, 10 at most) and caches archive documents on disk
 
-Status: early development (0.2.1).
+Status: early development (0.2.2).
+
+Visit the [Parsec website](https://pars.ec/), [explore a filing](https://pars.ec/demo/), or follow the [MCP setup guide](https://pars.ec/mcp/).
 
 ## Install
 
