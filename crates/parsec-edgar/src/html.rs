@@ -1148,7 +1148,7 @@ fn kept_lines<'a>(
             gone[i] = true;
         }
     }
-    for i in legacy_dotted_pages(&lines, &starts, &is_cell, clear_breaks) {
+    for i in legacy_dotted_pages(&lines, &starts, &is_cell, &ends_page, clear_breaks) {
         gone[i] = true;
     }
     lines.into_iter().zip(gone).filter(|&(_, gone)| !gone).map(|(l, _)| l).collect()
@@ -1157,12 +1157,20 @@ fn kept_lines<'a>(
 /// Dotted footer numbers in older HTML can form a page-sized sequence even
 /// when only some pages end with a line break that clears floats. Those
 /// breaks corroborate the numbers without changing other page cleanup.
-fn legacy_dotted_pages(lines: &[&str], starts: &[usize], is_cell: &[bool], clear_breaks: &[usize]) -> Vec<usize> {
+fn legacy_dotted_pages(
+    lines: &[&str],
+    starts: &[usize],
+    is_cell: &[bool],
+    ends_page: &[bool],
+    clear_breaks: &[usize],
+) -> Vec<usize> {
     const MIN_PAGES: usize = 5;
     const MIN_CONFIRMED: usize = 3;
     if clear_breaks.len() < MIN_CONFIRMED {
         return Vec::new();
     }
+    let clears_between =
+        |from, to| clear_breaks.get(clear_breaks.partition_point(|&p| p < from)).is_some_and(|&p| p <= to);
     let pages: Vec<(usize, u32, bool)> = lines
         .iter()
         .enumerate()
@@ -1173,7 +1181,12 @@ fn legacy_dotted_pages(lines: &[&str], starts: &[usize], is_cell: &[bool], clear
             }
             let end = starts[i] + line.len();
             let next = starts.get(i + 1).copied().unwrap_or(usize::MAX);
-            let clears = clear_breaks.get(clear_breaks.partition_point(|&p| p < end)).is_some_and(|&p| p <= next);
+            let clears = clears_between(end, next);
+            // A standalone note number can follow the last footer in the
+            // sequence. A break before it marks the start of a new page.
+            if !clears && i > 0 && (ends_page[i - 1] || clears_between(starts[i - 1] + lines[i - 1].len(), starts[i])) {
+                return None;
+            }
             Some((i, digits.parse().ok()?, clears))
         })
         .collect();
@@ -2867,10 +2880,6 @@ mod tests {
         assert_eq!(text, format!("{list}More.\n"));
     }
 
-    /// The few pages of signatures, schedules or an exhibit index numbered
-    /// "S-1", "S-2", "E-1" and so on lose their page numbers when the copies
-    /// that end printed pages count up from 1, also on the last line of the
-    /// document and in text filings.
     #[test]
     fn legacy_clear_breaks_confirm_a_run_of_dotted_page_numbers() {
         let paragraph = "The company reports operating results and significant investments for the period. ".repeat(20);
@@ -2900,6 +2909,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_note_number_after_a_dotted_footer_stays_at_the_start_of_its_page() {
+        let paragraph = "The company reports operating results and significant investments for the period. ".repeat(22);
+        for boundary in ["<br clear='all'>", "<div style='page-break-after: always'></div>"] {
+            let pages: String = (20..=26)
+                .map(|page| {
+                    let page_end = if page == 26 { boundary } else { "<br clear='all'>" };
+                    format!("<p>{paragraph}</p><p style='text-align:right'>{page}.</p>{page_end}")
+                })
+                .collect();
+            let html = format!("{pages}<p><b>27.</b><br>Income Taxes</p>");
+            let text = html_to_text(&html);
+            assert!(text.trim_end().ends_with("27.\nIncome Taxes"), "Missing the note after {boundary}");
+            assert_eq!(text.lines().count(), 9);
+            assert_eq!(html_to_text_and_tables(&html).0, text);
+        }
+    }
+
+    /// The few pages of signatures, schedules or an exhibit index numbered
+    /// "S-1", "S-2", "E-1" and so on lose their page numbers when the copies
+    /// that end printed pages count up from 1, also on the last line of the
+    /// document and in text filings.
     #[test]
     fn page_numbers_with_a_prefix_on_a_few_last_pages_dropped() {
         let page_break = "<div style=\"page-break-after: always\"></div>";
