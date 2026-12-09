@@ -91,6 +91,7 @@ pub fn html_to_text(html: &str) -> String {
         &data_rows(&out.table_rows),
         &out.breaks,
         &out.typed_breaks,
+        &out.clear_breaks,
     ))
 }
 
@@ -118,6 +119,7 @@ pub fn html_to_text_and_tables(html: &str) -> (String, Vec<Table>) {
         &data_rows(&out.table_rows),
         &out.breaks,
         &out.typed_breaks,
+        &out.clear_breaks,
     );
     let text = join_lines(&lines);
     let tables = locate_tables(&out.buf, &lines, &text, out.rows.unwrap_or_default());
@@ -185,7 +187,7 @@ fn plain_text(s: &str) -> String {
         last = all.end();
     }
     text.push_str(&s[last..]);
-    join_lines(&kept_lines(&text, &[], &[], &[], &breaks, &[]))
+    join_lines(&kept_lines(&text, &[], &[], &[], &breaks, &[], &[]))
 }
 
 #[derive(Default)]
@@ -218,6 +220,9 @@ struct Out {
     breaks: Vec<usize>,
     /// The `breaks` at `<PAGE>` tags inside `<pre>`, in order.
     typed_breaks: Vec<usize>,
+    /// Line breaks that clear floats. Older filings also use these at
+    /// page ends, where they can corroborate a run of dotted footers.
+    clear_breaks: Vec<usize>,
     /// Table rows rendered into `buf`, recorded only when tables are wanted.
     rows: Option<Vec<RowRecord>>,
     /// For each row group (`<tbody>`, `<thead>` or `<tfoot>`) whose rows are
@@ -633,7 +638,12 @@ fn render(root: NodeRef<Node>, out: &mut Out) {
                     out.upper = upper;
                 }
                 match el.name() {
-                    "br" => out.newline(),
+                    "br" => {
+                        out.newline();
+                        if el.attr("clear").is_some_and(|value| value.trim().eq_ignore_ascii_case("all")) {
+                            out.clear_breaks.push(out.buf.len());
+                        }
+                    }
                     "tr" if out.depth < MAX_TABLE_DEPTH => render_row(node, out),
                     name => {
                         if is_block(name) {
@@ -756,6 +766,7 @@ fn render_row(tr: NodeRef<Node>, out: &mut Out) {
                 let within = |p: usize| p.clamp(cell.text.start, cell.text.end);
                 out.breaks.extend(cell.out.breaks.iter().map(|&p| moved(within(p))));
                 out.typed_breaks.extend(cell.out.typed_breaks.iter().map(|&p| moved(within(p))));
+                out.clear_breaks.extend(cell.out.clear_breaks.iter().map(|&p| moved(within(p))));
                 if !all_lines {
                     out.cell_lines.extend(cell.out.cell_lines.iter().map(|&p| moved(p)));
                     out.cell_rows.extend(cell.out.cell_rows.iter().map(|r| moved(r.start)..moved(r.end)));
@@ -1024,6 +1035,7 @@ fn kept_lines<'a>(
     table_rows: &[Range<usize>],
     breaks: &[usize],
     typed_breaks: &[usize],
+    clear_breaks: &[usize],
 ) -> Vec<&'a str> {
     debug_assert!(cell_lines.is_sorted(), "cell lines are recorded in text order");
     debug_assert!(cell_rows.is_sorted_by_key(|r| r.start), "cell rows are recorded in text order");
@@ -1136,7 +1148,48 @@ fn kept_lines<'a>(
             gone[i] = true;
         }
     }
+    for i in legacy_dotted_pages(&lines, &starts, &is_cell, clear_breaks) {
+        gone[i] = true;
+    }
     lines.into_iter().zip(gone).filter(|&(_, gone)| !gone).map(|(l, _)| l).collect()
+}
+
+/// Dotted footer numbers in older HTML can form a page-sized sequence even
+/// when only some pages end with a line break that clears floats. Those
+/// breaks corroborate the numbers without changing other page cleanup.
+fn legacy_dotted_pages(lines: &[&str], starts: &[usize], is_cell: &[bool], clear_breaks: &[usize]) -> Vec<usize> {
+    const MIN_PAGES: usize = 5;
+    const MIN_CONFIRMED: usize = 3;
+    if clear_breaks.len() < MIN_CONFIRMED {
+        return Vec::new();
+    }
+    let pages: Vec<(usize, u32, bool)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let digits = line.strip_suffix('.')?;
+            if is_cell[i] || digits.len() > 3 || !digits.bytes().all(|d| d.is_ascii_digit()) {
+                return None;
+            }
+            let end = starts[i] + line.len();
+            let next = starts.get(i + 1).copied().unwrap_or(usize::MAX);
+            let clears = clear_breaks.get(clear_breaks.partition_point(|&p| p < end)).is_some_and(|&p| p <= next);
+            Some((i, digits.parse().ok()?, clears))
+        })
+        .collect();
+    if pages.len() < MIN_PAGES {
+        return Vec::new();
+    }
+    let before = bytes_before(lines);
+    pages
+        .chunk_by(|a, b| matches!(b.1.checked_sub(a.1), Some(1..=3)))
+        .filter(|run| {
+            run.len() >= MIN_PAGES
+                && run.iter().filter(|p| p.2).count() >= MIN_CONFIRMED
+                && full_pages(run.windows(2).map(|w| before[w[1].0] - before[w[0].0]).collect())
+        })
+        .flat_map(|run| run.iter().map(|p| p.0))
+        .collect()
 }
 
 /// Take the page number off the end of the last line of a page in a text
@@ -2818,6 +2871,35 @@ mod tests {
     /// "S-1", "S-2", "E-1" and so on lose their page numbers when the copies
     /// that end printed pages count up from 1, also on the last line of the
     /// document and in text filings.
+    #[test]
+    fn legacy_clear_breaks_confirm_a_run_of_dotted_page_numbers() {
+        let paragraph = "The company reports operating results and significant investments for the period. ".repeat(20);
+        let pages = |text: &str, breaks: bool| -> String {
+            (2..=8)
+                .map(|page| {
+                    let clear = match (breaks, page) {
+                        (true, 2 | 4 | 6) => "<br clear='ALL'>",
+                        _ => "",
+                    };
+                    format!("<p>{text}</p><p>&nbsp;&nbsp;{page}.</p>{clear}")
+                })
+                .collect()
+        };
+        let html = pages(&paragraph, true);
+        let text = html_to_text(&html);
+        assert_eq!(text.lines().count(), 7);
+        let (text_with_tables, _) = html_to_text_and_tables(&html);
+        assert_eq!(text_with_tables, text);
+        let with_table = format!("{html}<table><tr><td>Numbered entry</td><td>2.</td></tr></table>");
+        assert!(html_to_text(&with_table).contains("Numbered entry\t2."));
+
+        for other in [pages(&paragraph, false), pages("Each entry has a short note.", true)] {
+            let text = html_to_text(&other);
+            assert!(text.lines().any(|line| line == "2."));
+            assert!(text.lines().any(|line| line == "8."));
+        }
+    }
+
     #[test]
     fn page_numbers_with_a_prefix_on_a_few_last_pages_dropped() {
         let page_break = "<div style=\"page-break-after: always\"></div>";
