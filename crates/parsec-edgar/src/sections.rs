@@ -5012,11 +5012,22 @@ fn statements_after_items(text: &str, start: usize, body: usize, end: usize, ref
     });
     static SCHEDULES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bschedules?\b").unwrap());
     static EXHIBITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bexhibits?\b").unwrap());
+    static SCHEDULE_AUDIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bon[ \t]+(?:the[ \t]+)?financial[ \t]+statement[ \t]+schedules?[.:]?$").unwrap()
+    });
     let lines = item_lines(text, start, end);
     let exhibit_index = |line: &str| capital_match(&EXHIBITS_INDEX_HEADING, line);
     let own_text = |line: &str| EXHIBITS_ITEM_PART.is_match(line) || exhibit_index(line);
     let report_line = |line: &str| AUDITORS_REPORT_HEADING.is_match(line) && statement_heading(line);
     let report_text = |report: usize| report_text_under(text, &lines[report + 1..], end, report_line);
+    let schedule_audit = |report: usize| {
+        SCHEDULE_AUDIT.is_match(lines[report].1)
+            || lines[report + 1..]
+                .iter()
+                .find(|(_, line)| !line.is_empty())
+                .is_some_and(|&(_, line)| SCHEDULE_AUDIT.find(line).is_some_and(|title| title.start() == 0))
+    };
+    let last_own = |report: usize| lines[..report].iter().rposition(|&(_, line)| own_text(line));
     // The Item's own text after the report at `report`, or else the exhibit
     // index or the end of the Item, where the search stopped.
     let own_after = |report: usize| -> std::result::Result<usize, usize> {
@@ -5033,7 +5044,7 @@ fn statements_after_items(text: &str, start: usize, body: usize, end: usize, ref
     // Where the statements open under the report at `report`, which has the
     // report's text under it or not, and is the Item's first report heading
     // or a later one.
-    let opens = |report: usize, with_text: bool, first: bool| -> Option<usize> {
+    let opens = |report: usize, with_text: bool, first: bool, cover: Option<usize>| -> Option<usize> {
         if !refers && !with_text {
             return None;
         }
@@ -5057,9 +5068,14 @@ fn statements_after_items(text: &str, start: usize, body: usize, end: usize, ref
         if after.len() < MIN_PRINTED && !by_kinds {
             return None;
         }
-        let own_end = lines[..report].iter().rposition(|&(_, l)| own_text(l)).map_or(0, |o| o + 1);
+        let own_end = last_own(report).map_or(0, |o| o + 1);
         if !refers && own_end > 0 && SCHEDULES.is_match(lines[own_end - 1].1) {
             return None;
+        }
+        // An audited entity's cover after the registrant's schedule marks
+        // a new set. The schedule above can repeat titles from the Item.
+        if by_kinds && cover.is_some() {
+            return cover;
         }
         // The first letters of a title, as many as `TitleIndex` compares.
         fn head(key: &str) -> Option<&str> {
@@ -5124,11 +5140,40 @@ fn statements_after_items(text: &str, start: usize, body: usize, end: usize, ref
         }
         Some(index.map_or(lines[report].0, |i| lines[i].0))
     };
+    // Some investment funds print their portfolio and financial statements
+    // before the auditors' report. Require a separate portfolio heading
+    // after the exhibit list and several kinds of statements before the audit.
+    let portfolio_before_report = |report: usize| {
+        let own = last_own(report)?;
+        if !lists_no_statements(lines[own].1) {
+            return None;
+        }
+        let portfolio = (own + 2..report).find(|&i| {
+            let (pos, line) = lines[i];
+            pos > body
+                && (line.eq_ignore_ascii_case("Consolidated Portfolio of Investments")
+                    || line.eq_ignore_ascii_case("Portfolio of Investments"))
+                && !exhibit_cell(text, pos)
+        })?;
+        // A list can name the same statements without printing their text.
+        if lines[report].0 - lines[portfolio].0 <= SAME_BLOCK {
+            return None;
+        }
+        let kinds = lines[portfolio + 1..report]
+            .iter()
+            .filter(|(_, line)| statement_heading(line))
+            .fold(0u8, |kinds, &(_, line)| kinds | statement_kind(line));
+        (kinds.count_ones() >= MIN_KINDS).then_some(lines[portfolio].0)
+    };
+    let cut_at = |report, with_text, first| {
+        opens(report, with_text, first, None)
+            .or_else(|| (refers && with_text).then(|| portfolio_before_report(report)).flatten())
+    };
     // The Item's first report heading, when none of its own text follows.
     let first = lines.iter().position(|&(_, l)| report_line(l))?;
     // Reports before `clear` have none of the Item's own text after them.
     let (mut from, mut clear) = match own_after(first) {
-        Err(stop) => match opens(first, report_text(first), true) {
+        Err(stop) => match cut_at(first, report_text(first), true) {
             Some(cut) => return Some(cut),
             None => (first + 1, stop),
         },
@@ -5144,7 +5189,53 @@ fn statements_after_items(text: &str, start: usize, body: usize, end: usize, ref
             Err(stop) => (from, clear) = (report + 1, stop),
         }
     };
-    opens(report, true, false)
+    let cut = cut_at(report, true, false);
+    if cut.is_some() || !schedule_audit(report) {
+        return cut;
+    }
+
+    // An audit of the registrant's schedule can precede the audited
+    // statements of another entity. Keep the schedule and its audit.
+    let next = (report + 1..lines.len()).find(|&i| report_line(lines[i].1) && !schedule_audit(i) && report_text(i))?;
+    own_after(next).err()?;
+    let cover_title = (report + 1..next)
+        .rev()
+        .filter(|&i| !lines[i].1.is_empty())
+        .take(3)
+        .find(|&i| lines[i].1.eq_ignore_ascii_case("Financial Statements"));
+    let cover = cover_title
+        .and_then(|title| lines[report + 1..title].iter().rfind(|(_, line)| !line.is_empty()))
+        .filter(|&&(_, name)| {
+            names_filer(name, &text[lines[next].0..end])
+                || (statement_heading(name)
+                    && name.split_whitespace().next_back().is_some_and(|word| word.eq_ignore_ascii_case("Partnership"))
+                    && lines[next + 1..].iter().take(15).any(|&(_, line)| line.eq_ignore_ascii_case(name)))
+        })
+        .map(|&(pos, _)| pos);
+    opens(next, true, false, cover)
+}
+
+/// A note after the exhibits that announces the statements on the next page
+/// goes with their contents page when both precede the verified boundary.
+fn statements_transition(text: &str, start: usize, cut: usize) -> usize {
+    let mut contents = None;
+    let before = text[start..cut].lines().rev().filter(|line| !line.trim().is_empty()).take(32);
+    for (i, line) in before.enumerate() {
+        let trimmed = line.trim();
+        if EXHIBITS_ITEM_PART.is_match(trimmed) || capital_match(&EXHIBITS_INDEX_HEADING, trimmed) {
+            break;
+        }
+        if trimmed.eq_ignore_ascii_case("Contents") || trimmed.eq_ignore_ascii_case("Table of Contents") {
+            contents = Some(i);
+        }
+        let notice = trimmed.trim_end_matches('.').trim_matches(['(', ')']).trim_end_matches('.');
+        if notice.eq_ignore_ascii_case("Financial statements follow on next page")
+            && contents.is_some_and(|heading| i - heading <= 3)
+        {
+            return line.as_ptr() as usize - text.as_ptr() as usize;
+        }
+    }
+    cut
 }
 
 /// Whether the lines under an auditors' report heading, up to the next line
@@ -6781,6 +6872,7 @@ fn split_sections(text: &str, kind: FormKind, dates: Option<Dates>) -> Vec<Secti
                     }
                     None => None,
                 };
+                let statements = statements.map(|cut| statements_transition(text, start, cut));
                 let schedules = last.then(|| schedules_after_items(text, start, end)).flatten();
                 let glossary = last.then(|| glossary_start(text, start, end)).flatten();
                 statements.into_iter().chain(schedules).chain(glossary).min()
@@ -15204,6 +15296,86 @@ Pursuant to ...
         let text = format!("{}{}", &text[..first], &text[text.find(report).unwrap()..]);
         let s = extract_sections(&text, FormKind::TenK);
         assert_eq!(s[1].end, text.find(report).unwrap());
+    }
+
+    #[test]
+    fn a_portfolio_before_its_auditors_report_ends_the_exhibits_item() {
+        let body = BODY.repeat(30);
+        let portfolio = "CONSOLIDATED PORTFOLIO OF INVESTMENTS";
+        let text = format!(
+            "ITEM 8. FINANCIAL STATEMENTS AND SUPPLEMENTARY DATA\nSee pages 20 through 49 hereof.\n\
+             ITEM 14. EXHIBITS, FINANCIAL STATEMENTS AND REPORTS ON FORM 8-K.\n\
+             (a) Financial Statements\nConsolidated Statement of Assets and Liabilities as of December 31, 2000\n\
+             Consolidated Statement of Operations for the fiscal year ended December 31, 2000\n\
+             Consolidated Statement of Cash Flows for the fiscal year ended December 31, 2000\n\
+             (b) Reports on Form 8-K:\nNone.\n(c) The following is a list of all exhibits:\n3    Operating Agreement\n\
+             {portfolio}\n{body}\nCONSOLIDATED STATEMENT OF ASSETS AND LIABILITIES\n{body}\n\
+             CONSOLIDATED STATEMENT OF OPERATIONS\n{body}\nCONSOLIDATED STATEMENT OF CASH FLOWS\n{body}\n\
+             INDEPENDENT AUDITORS' REPORT\nWe have audited the accompanying financial statements.\nSIGNATURES\n"
+        );
+        let sections = extract_sections(&text, FormKind::TenK);
+        assert_eq!(ids(&sections), ["item_8", "item_14"]);
+        assert_eq!(sections[1].end, text.find(portfolio).unwrap());
+        assert!(sections[1].text.ends_with("3    Operating Agreement"));
+
+        for incomplete in [
+            text.replace("We have audited the accompanying financial statements.", "See our accompanying opinion."),
+            text.replace("CONSOLIDATED STATEMENT OF CASH FLOWS", "SUPPLEMENTARY DATA"),
+            text.replace(&body, ""),
+        ] {
+            let sections = extract_sections(&incomplete, FormKind::TenK);
+            assert_eq!(sections[1].end, incomplete.find("SIGNATURES").unwrap());
+        }
+    }
+
+    #[test]
+    fn a_schedule_audit_stays_with_the_exhibits_before_an_audited_partnership() {
+        let body = BODY.repeat(30);
+        let entity = "EXAMPLE LIMITED PARTNERSHIP";
+        let report = "REPORT OF INDEPENDENT REGISTERED PUBLIC ACCOUNTING FIRM";
+        let text = format!(
+            "ITEM 8. FINANCIAL STATEMENTS AND SUPPLEMENTARY DATA\nSee the Annual Report.\n\
+             ITEM 15. EXHIBITS AND FINANCIAL STATEMENT SCHEDULES\n\
+             Report of Independent Registered Public Accounting Firm\tAnnual Report*\n\
+             (2) Financial Statement Schedules\nValuation and Qualifying Accounts\tpage S-2\n\
+             Description\tpage S-3\nBalance at End of Year\tpage S-3\n\
+             (3) Exhibits\n10.1\tOperating Agreement\n\
+             {report}\nON FINANCIAL STATEMENT SCHEDULE\nWe have audited the schedule.\n\
+             SCHEDULE II—VALUATION AND QUALIFYING ACCOUNTS\nDescription\nBalance at End of Year\nAs Restated\t$53,536\n\
+             {entity}\nFINANCIAL STATEMENTS\nThese statements are filed for the registrant's investment.\n\
+             {report}\nWe have audited the accompanying balance sheets.\n\
+             {entity}\nBALANCE SHEETS\n{body}\nSTATEMENTS OF OPERATIONS\n{body}\n\
+             STATEMENTS OF CASH FLOWS\n{body}\nSIGNATURES\n"
+        );
+        let sections = extract_sections(&text, FormKind::TenK);
+        assert_eq!(ids(&sections), ["item_8", "item_15"]);
+        assert!(sections[1].text.ends_with("As Restated\t$53,536"));
+        assert_eq!(sections[1].end, text.find(entity).unwrap());
+
+        let unsigned =
+            text.replace("We have audited the accompanying balance sheets.", "The following information is provided.");
+        let sections = extract_sections(&unsigned, FormKind::TenK);
+        assert_eq!(sections[1].end, unsigned.find("SIGNATURES").unwrap());
+    }
+
+    #[test]
+    fn a_note_announcing_a_statements_contents_page_ends_the_exhibits_item() {
+        let body = BODY.repeat(30);
+        let boundary = "(Financial statements follow on next page)";
+        let text = format!(
+            "ITEM 8. FINANCIAL STATEMENTS AND SUPPLEMENTARY DATA\nSee the attached statements.\n\
+             ITEM 15. EXHIBITS AND FINANCIAL STATEMENT SCHEDULES\nExhibit\nNumber\n\
+             31.1\tCertification.\n32.1\tCertification.\n101\tInteractive data files.\n\
+             {boundary}\nExample Acquisition Corp.\n(a development stage company)\nContents\n\
+             Report of Independent Auditors\tF-2\nBalance Sheets\tF-3\nStatement of Operations\tF-4\n\
+             Statement of Cash Flows\tF-5\nREPORT OF INDEPENDENT AUDITORS\n\
+             We have audited the accompanying balance sheets.\nBALANCE SHEETS\n{body}\n\
+             STATEMENT OF OPERATIONS\n{body}\nSTATEMENT OF CASH FLOWS\n{body}\nSIGNATURES\n"
+        );
+        let sections = extract_sections(&text, FormKind::TenK);
+        assert_eq!(ids(&sections), ["item_8", "item_15"]);
+        assert_eq!(sections[1].end, text.find(boundary).unwrap());
+        assert!(sections[1].text.ends_with("101\tInteractive data files."));
     }
 
     #[test]
