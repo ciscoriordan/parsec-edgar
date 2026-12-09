@@ -5757,28 +5757,47 @@ fn unnumbered_annual_items(text: &str, keys: &[Key]) -> Option<Vec<(Candidate, u
     }
 
     let body = body?;
-    let end = signatures_after(text, lines[body].0).unwrap_or(text.len());
-    let mut recovered = Vec::new();
-    let mut from = 0;
-    let mut parts = 0u8;
+    let start = lines[body].0;
+    let end = signatures_after(text, start).unwrap_or(text.len());
+    let body_len = (end - start).max(1) as f64;
+    let count_weight = keys.len() as f64 + 1.0;
+    let mut matches = Vec::new();
     for &(pos, line) in lines[body..].iter().take_while(|&&(pos, _)| pos < end) {
         if let Some(mark) = part_label(line) {
             part = mark;
-        } else if let Some(title) = body_title(line)
-            && let Some(offset) = contents[from..].iter().position(|&(_, p, ref t)| p == part && same_title(t, &title))
-        {
-            let (key, _, _) = contents[from + offset];
-            recovered.push((added_candidate(text, pos, keys[key].item, line), key));
-            parts |= part;
-            from += offset + 1;
+            continue;
         }
+        let Some(title) = body_title(line) else { continue };
+        let in_part = |row: &&(usize, u8, String)| row.1 == part;
+        let target = contents.iter().filter(in_part).find(|row| row.2 == title).or_else(|| {
+            let mut options = contents.iter().filter(in_part).filter(|row| same_title(&row.2, &title));
+            let first = options.next()?;
+            options.next().is_none().then_some(first)
+        });
+        let Some(&(key, _, ref listed_title)) = target else { continue };
+        let mut candidate = added_candidate(text, pos, keys[key].item, line);
+        // Prefer more Items, then more exact matches, then earlier lines.
+        let exact = if title == *listed_title { 1.0 } else { 0.0 };
+        let earlier = (end - pos) as f64 / body_len / count_weight;
+        candidate.score = count_weight + exact + earlier;
+        matches.push(candidate);
     }
+
+    let picks = best_chain(&matches, keys);
+    let parts =
+        contents.iter().filter(|row| picks.iter().any(|&(_, key)| key == row.0)).fold(0u8, |parts, row| parts | row.1);
     // A second contents list can also repeat the titles. Require text of
     // its own between headings as well as matches in more than one Part.
-    (recovered.len() >= 3
-        && parts.count_ones() > 1
-        && recovered.windows(2).any(|w| w[1].0.pos - w[0].0.pos > SAME_BLOCK))
-    .then_some(recovered)
+    if picks.len() < 3
+        || parts.count_ones() < 2
+        || !picks.windows(2).any(|w| matches[w[1].0].pos - matches[w[0].0].pos > SAME_BLOCK)
+    {
+        return None;
+    }
+    // Remove from the back so the remaining picked indexes stay valid.
+    let mut recovered: Vec<_> = picks.into_iter().rev().map(|(i, key)| (matches.swap_remove(i), key)).collect();
+    recovered.reverse();
+    Some(recovered)
 }
 
 /// Recover Part I Item 1 when only the quarterly contents list numbers it.
@@ -7017,6 +7036,26 @@ mod tests {
         let sections = extract_sections(&text, FormKind::TenKsb);
         assert_eq!(ids(&sections), ["item_1", "item_2", "item_6", "item_7"]);
         assert!(sections[2].heading.starts_with("MANAGEMENT'S DISCUSSION AND ANALYSIS"));
+    }
+
+    #[test]
+    fn an_internal_title_does_not_skip_an_earlier_unnumbered_item() {
+        let body = BODY.repeat(30);
+        let index = "PART I\nItem 1.\tBusiness\t3\nItem 1A.\tRisk Factors\t7\nItem 2.\tProperties\t12\n\
+                     PART II\nItem 7.\tManagement's Discussion and Analysis\t17\n\
+                     Item 8.\tFinancial Statements and Supplementary Data\t21\n";
+        for internal_title in ["PROPERTIES AND FACILITIES", "PROPERTIES"] {
+            let text = format!(
+                "{index}PART I\nBUSINESS\n{body}\n{internal_title}\nOur warehouses serve the business.\n\
+                 RISK FACTORS\n{body}\nPROPERTIES\n{body}\n\
+                 PART II\nMANAGEMENT'S DISCUSSION AND ANALYSIS\n{body}\n\
+                 FINANCIAL STATEMENTS AND SUPPLEMENTARY DATA\n{body}\nSIGNATURES\n"
+            );
+            let sections = extract_sections(&text, FormKind::TenK);
+            assert_eq!(ids(&sections), ["item_1", "item_1a", "item_2", "item_7", "item_8"]);
+            assert!(sections[0].text.contains("Our warehouses serve the business."));
+            assert_eq!(sections[2].start, text.rfind("PROPERTIES\n").unwrap());
+        }
     }
 
     #[test]
