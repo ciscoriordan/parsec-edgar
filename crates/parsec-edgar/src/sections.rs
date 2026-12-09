@@ -1382,6 +1382,8 @@ struct Candidate {
     /// The executive officers caption: the title names executive officers, or
     /// a 10-K numbers the heading 4A.
     officers: bool,
+    /// A filer-specific heading that reuses an official Item number.
+    extra_item: bool,
     /// The heading names more Items, up to this one: `9A` in `Items 9 and
     /// 9A.`, `8` in `ITEM 7A & 8.`, `9B` in `ITEMS 9, 9A AND 9B.`, `5` in
     /// `Item 1-5.`
@@ -2099,6 +2101,7 @@ fn candidates(text: &str, kind: FormKind, lines: &[(usize, usize)], unread: &Has
                 title_part,
                 listed: false,
                 officers,
+                extra_item: false,
                 joined,
                 bare_list,
                 cites,
@@ -2143,6 +2146,11 @@ fn candidates(text: &str, kind: FormKind, lines: &[(usize, usize)], unread: &Has
     let cands =
         drop_item_references(drop_contents_entries(cands, text, keys, unread, kind.annual()), keys, kind.annual());
     let mut cands = drop_running_headers(cands, keys);
+    if kind == FormKind::TenK
+        && let Some(extra) = extra_item_14(text, &cands, keys)
+    {
+        cands[extra].extra_item = true;
+    }
     // Score by the gap to the next heading of a different Item, so repeated
     // running headers of one Item do not split its score.
     set_gaps(&mut cands, text.len());
@@ -5877,6 +5885,7 @@ fn added_candidate(text: &str, pos: usize, label: &str, printed: &str) -> Candid
         title_part: None,
         listed: false,
         officers: false,
+        extra_item: false,
         joined: None,
         bare_list: false,
         cites: false,
@@ -6602,8 +6611,8 @@ fn due_day(period: &str, days: i64) -> String {
 }
 
 /// Best chain of (candidate, key) pairs where both candidate position and
-/// Item order increase, in document order. Running headers (`repeats`) take
-/// no part: the line they repeat stands for them.
+/// Item order increase, in document order. Running headers (`repeats`) and
+/// filer-specific headings that reuse an official number take no part.
 fn best_chain(cands: &[Candidate], keys: &[Key]) -> Vec<(usize, usize)> {
     struct State {
         cand: usize,
@@ -6619,7 +6628,7 @@ fn best_chain(cands: &[Candidate], keys: &[Key]) -> Vec<(usize, usize)> {
     // never equal: a candidate compares one state for each key rather than
     // every state before it.
     let mut best_of_key: Vec<Option<usize>> = vec![None; keys.len()];
-    for (ci, cand) in cands.iter().enumerate().filter(|(_, c)| c.repeats.is_none()) {
+    for (ci, cand) in cands.iter().enumerate().filter(|(_, c)| c.repeats.is_none() && !c.extra_item) {
         // A PART line fixes the part; otherwise a title that names one part does.
         let part = cand.part.or(cand.title_part);
         let fits = |key: &Key| key.item == cand.label && (part.is_none() || key.part == part);
@@ -6685,6 +6694,38 @@ fn unread_headers(cands: &[Candidate], picks: &[(usize, usize)]) -> Option<HashS
         .map(|(at, _)| at)
         .collect();
     (!read.is_empty()).then_some(read)
+}
+
+/// A 10-K can use Item 14 for a filer-specific disclosure in an earlier
+/// Part and again for the historical exhibits heading under Part IV.
+/// The earlier heading ends the preceding Item and stays out of the chain.
+fn extra_item_14(text: &str, cands: &[Candidate], keys: &[Key]) -> Option<usize> {
+    let item = keys.iter().find(|k| k.item == "14")?;
+    let mut copies = cands.iter().enumerate().filter(|(_, c)| c.label == item.item && c.repeats.is_none());
+    let (index, extra) = copies.next()?;
+    let (_, exhibits) = copies.next()?;
+    if extra.bare
+        || extra.joined.is_some()
+        || exhibits.bare
+        || item.titles().any(|title| same_title(&extra.title, &title_key(title)))
+        || title_words(&exhibits.printed) != title_words(OLD_EXHIBITS)
+    {
+        return None;
+    }
+
+    let part_heading = |line: &str| {
+        let part = PART_NUMERAL.captures(line)?;
+        let tail = line[part.get(0)?.end()..].trim();
+        tail.trim_matches(['.', ':']).is_empty().then(|| part_bit(&part[1]))
+    };
+    let part_iv = part_bit("IV");
+    let extra_part = text[..extra.pos].lines().rev().find_map(part_heading)?;
+    let exhibits_part =
+        text[..exhibits.pos].lines().rev().find(|line| !line.trim().is_empty()).and_then(part_heading)?;
+    (extra_part < part_iv
+        && exhibits_part == part_iv
+        && signatures_after(text, extra.pos).is_none_or(|signed| signed >= exhibits.pos))
+    .then_some(index)
 }
 
 /// Item sections, titled for the report's dates when they are given.
@@ -6774,16 +6815,17 @@ fn split_sections(text: &str, kind: FormKind, dates: Option<Dates>) -> Vec<Secti
     let doc_end = signatures_after(text, last_start).unwrap_or(text.len());
     let doc_end = attached_document(text, last_start, doc_end).unwrap_or(doc_end);
     let doc_end = power_of_attorney(text, last_start, doc_end).unwrap_or(doc_end);
-    // In an annual report, titled headings of Items the form does not define
-    // ("Item 4A. Executive Officers") end the section before them, except the
-    // lettered headings of an Item filled from them ("Item 5B" inside Item 5).
+    // A filer-specific Item ends the section before it. This includes extra
+    // numbers ("Item 4A. Executive Officers") and a heading that reuses an
+    // official number. Lettered headings used to fill an Item stay inside it.
     let stops: Vec<usize> = if kind.annual() {
         cands
             .iter()
             .filter(|c| {
-                !c.bare
-                    && !keys.iter().any(|k| k.item == c.label)
-                    && (c.officers || !filled.contains(&item_number(&c.label)))
+                c.extra_item
+                    || (!c.bare
+                        && !keys.iter().any(|k| k.item == c.label)
+                        && (c.officers || !filled.contains(&item_number(&c.label))))
             })
             .map(|c| c.pos)
             .collect()
@@ -17112,6 +17154,58 @@ Pursuant to ...
              {OWN_INDEX_NEXT_ITEMS}BUSINESS\n{body}\nFINANCIAL STATEMENTS\n{body}\nSIGNATURES\nWIDGET CORP\n"
         );
         assert_eq!(ids(&extract_sections(&text, FormKind::TenK)), ["item_7"]);
+    }
+
+    #[test]
+    fn part_four_exhibits_start_at_their_own_item_14() {
+        let disclosure = "Item 14. YEAR 2000 COMPLIANCE";
+        let exhibits = "Item 14. Exhibits, Financial Statement Schedules, and Reports on Form 8-K.";
+        let text = format!(
+            "PART III\nItem 13. Certain Relationships and Related Transactions\nNone.\n\
+             {disclosure}\nThe Company continues its Year 2000 readiness project.\n\
+             PART IV\n{exhibits}\nExhibit 21. Subsidiaries of the registrant.\nSIGNATURES\n"
+        );
+        let sections = extract_sections(&text, FormKind::TenK);
+        assert_eq!(ids(&sections), ["item_13", "item_14"]);
+        assert_eq!(sections[1].heading, exhibits);
+        assert_eq!(sections[0].end, text.find(disclosure).unwrap());
+        assert!(sections[1].text.contains("Subsidiaries of the registrant."));
+    }
+
+    #[test]
+    fn extra_item_14_before_item_13_keeps_the_disclosure_separate_and_item_13_found() {
+        let disclosure = "Item 14. YEAR 2000 COMPLIANCE";
+        let exhibits = "Item 14. Exhibits, Financial Statement Schedules, and Reports on Form 8-K.";
+        for disclosure_body in [BODY.to_owned(), BODY.repeat(100)] {
+            let text = format!(
+                "PART III\nItem 12. Security Ownership of Certain Beneficial Owners and Management\nNone.\n\
+                 {disclosure}\n{disclosure_body}\n\
+                 Item 13. Certain Relationships and Related Transactions\nNone.\n\
+                 PART IV\n{exhibits}\nNo exhibits.\nSIGNATURES\n"
+            );
+            let sections = extract_sections(&text, FormKind::TenK);
+            assert_eq!(ids(&sections), ["item_12", "item_13", "item_14"]);
+            assert_eq!(sections[0].end, text.find(disclosure).unwrap());
+            assert_eq!(sections[2].heading, exhibits);
+        }
+    }
+
+    #[test]
+    fn part_four_exhibits_keep_an_existing_body_heading() {
+        let exhibits = "Item 14. Exhibits, Financial Statement Schedules, and Reports on Form 8-K.";
+        let filer_title = "Item 14. Documents Filed With This Report";
+        let standard_title = "Item 14. Principal Accountant Fees and Services";
+        for (start, original, boundary) in
+            [("PART IV", filer_title, ""), ("PART III", filer_title, "SIGNATURES\n"), ("PART III", standard_title, "")]
+        {
+            let text = format!(
+                "{start}\n{original}\nThe exhibits appear elsewhere in this report.\n\
+                 {boundary}PART IV\n{exhibits}\nList of exhibits.\nSIGNATURES\n"
+            );
+            let sections = extract_sections(&text, FormKind::TenK);
+            assert_eq!(ids(&sections), ["item_14"]);
+            assert_eq!(sections[0].heading, original, "{text}");
+        }
     }
 
     #[test]
