@@ -5687,6 +5687,100 @@ fn unnumbered_item_1(text: &str, cands: &[Candidate], keys: &[Key], picks: &[(us
     Some(added_candidate(text, pos, item_1.item, line))
 }
 
+/// An annual report can number its Items in the contents and print only
+/// their titles in the body. Use the contents to assign those numbers when
+/// the body repeats the titles across Parts and in form order.
+fn unnumbered_annual_items(text: &str, keys: &[Key]) -> Option<Vec<(Candidate, usize)>> {
+    let lines: Vec<_> = lines_in(text, 0, text.len()).into_iter().filter(|&(_, line)| !line.is_empty()).collect();
+    let part_label = |line: &str| {
+        let part = PART_NUMERAL.captures(line)?;
+        let tail = line[part.get(0)?.end()..].trim();
+        (tail.trim_matches(['.', ':']).is_empty() || ROW_PAGES.is_match(line)).then(|| part_bit(&part[1]))
+    };
+    let heading_key = |line: &str| {
+        let mut words = title_words(line);
+        if let [first, profession, fees, ..] = words.as_mut_slice()
+            && first == "principal"
+            && profession == "accounting"
+            && fees == "fee"
+        {
+            *profession = "accountant".to_owned();
+        }
+        words.concat()
+    };
+    let body_title = |line: &str| {
+        (line.starts_with(char::is_uppercase) && !line.chars().any(char::is_lowercase) && !ROW_PAGES.is_match(line))
+            .then(|| heading_key(line))
+    };
+
+    let mut contents: Vec<(usize, u8, String)> = Vec::new();
+    let mut part = 0;
+    let mut body = None;
+    for (i, &(_, line)) in lines.iter().enumerate() {
+        let following = lines.get(i + 1).map_or("", |&(_, line)| line);
+        if let Some(mark) = part_label(line) {
+            if mark == part_bit("I")
+                && part > mark
+                && !ROW_PAGES.is_match(line)
+                && let Some((_, _, first_title)) = contents.first()
+                && body_title(following).as_ref() == Some(first_title)
+            {
+                body = Some(i);
+                break;
+            }
+            part = mark;
+            continue;
+        }
+
+        let Some(row) = PERIODIC_HEADING.captures(line) else { continue };
+        let Some(key) = keys.iter().position(|k| k.item.eq_ignore_ascii_case(&row[1])) else { continue };
+        if part == 0 || (contents.is_empty() && (part != part_bit("I") || keys[key].item != "1")) {
+            continue;
+        }
+        let title = if let Some(pages) = ROW_PAGES.find(&row[2]) {
+            heading_key(&row[2][..pages.start()])
+        } else if !is_item_line(following)
+            && part_label(following).is_none()
+            && (ROW_PAGES.is_match(following) || PAGES_ALONE.is_match(following))
+        {
+            heading_key(&row[2])
+        } else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        if contents.last().is_some_and(|&(previous, _, _)| previous >= key) {
+            return None;
+        }
+        contents.push((key, part, title));
+    }
+
+    let body = body?;
+    let end = signatures_after(text, lines[body].0).unwrap_or(text.len());
+    let mut recovered = Vec::new();
+    let mut from = 0;
+    let mut parts = 0u8;
+    for &(pos, line) in lines[body..].iter().take_while(|&&(pos, _)| pos < end) {
+        if let Some(mark) = part_label(line) {
+            part = mark;
+        } else if let Some(title) = body_title(line)
+            && let Some(offset) = contents[from..].iter().position(|&(_, p, ref t)| p == part && same_title(t, &title))
+        {
+            let (key, _, _) = contents[from + offset];
+            recovered.push((added_candidate(text, pos, keys[key].item, line), key));
+            parts |= part;
+            from += offset + 1;
+        }
+    }
+    // A second contents list can also repeat the titles. Require text of
+    // its own between headings as well as matches in more than one Part.
+    (recovered.len() >= 3
+        && parts.count_ones() > 1
+        && recovered.windows(2).any(|w| w[1].0.pos - w[0].0.pos > SAME_BLOCK))
+    .then_some(recovered)
+}
+
 /// Recover Part I Item 1 when only the quarterly contents list numbers it.
 /// Start at the balance sheet after the paged Part II rows, with another
 /// primary statement before the body heading of Part I Item 2.
@@ -6606,7 +6700,7 @@ fn split_sections(text: &str, kind: FormKind, dates: Option<Dates>) -> Vec<Secti
     let mut picks = best_chain(&cands, keys);
     // Running headers among which the chain takes a line of another Item
     // are read as headings of their own, as other lines are.
-    let cands = match unread_headers(&cands, &picks) {
+    let mut cands = match unread_headers(&cands, &picks) {
         Some(read) => {
             let cands = candidates(text, kind, &lines, &read);
             picks = best_chain(&cands, keys);
@@ -6614,6 +6708,17 @@ fn split_sections(text: &str, kind: FormKind, dates: Option<Dates>) -> Vec<Secti
         }
         None => cands,
     };
+    if picks.is_empty()
+        && cands.is_empty()
+        && kind.annual()
+        && !lines.is_empty()
+        && let Some(recovered) = unnumbered_annual_items(text, keys)
+    {
+        for (cand, key) in recovered {
+            picks.push((cands.len(), key));
+            cands.push(cand);
+        }
+    }
     if picks.is_empty() {
         return Vec::new();
     }
@@ -6621,7 +6726,6 @@ fn split_sections(text: &str, kind: FormKind, dates: Option<Dates>) -> Vec<Secti
         add_out_of_order(text, &cands, keys, &mut picks);
     }
     let filled = add_lettered(&cands, keys, &mut picks);
-    let mut cands = cands;
     if kind != FormKind::EightK {
         for (cand, ki) in roman_items(text, &lines, &cands, keys, &picks) {
             let at = picks.partition_point(|&(p, _)| cands[p].pos < cand.pos);
@@ -6870,6 +6974,59 @@ mod tests {
             }
         }
         assert_eq!(kinds, every, "{names:?}");
+    }
+
+    #[test]
+    fn numbered_contents_identify_an_unnumbered_annual_report_body() {
+        let body = BODY.repeat(30);
+        let index = "PART I\nItem 1.\tBusiness\t3\nItem 2.\tProperties\t12\nItem 3.\tLegal Proceedings\t13\n\
+                     PART II\nItem 5.\tMarket for Registrant's Common Equity\t14\n\
+                     Item 7.\tManagement's Discussion and Analysis\t17\n\
+                     Item 8.\tFinancial Statements and Supplementary Data\t21\n\
+                     PART III\nItem 14.\tPrincipal Accountant Fees and Services\t35\n";
+        let headings = format!(
+            "PART I\nBUSINESS\n{body}\nRISK FACTORS\n{body}\n\
+             PROPERTIES\n{body}\nLEGAL PROCEEDINGS\nNone.\n\
+             PART II\nMARKET FOR THE REGISTRANT'S COMMON EQUITY\n{body}\n\
+             MANAGEMENT'S DISCUSSION AND ANALYSIS\n{body}\n\
+             FINANCIAL STATEMENTS AND SUPPLEMENTARY DATA\n{body}\n\
+             PART III\nPRINCIPAL ACCOUNTING FEES AND SERVICES\n{body}\nSIGNATURES\n"
+        );
+        let text = format!("{index}\n{headings}");
+        let sections = extract_sections(&text, FormKind::TenK);
+        assert_eq!(ids(&sections), ["item_1", "item_2", "item_3", "item_5", "item_7", "item_8", "item_14"]);
+        assert_eq!(sections[0].heading, "BUSINESS");
+        assert!(sections[0].text.contains("RISK FACTORS"));
+        assert_eq!(sections[3].heading, "MARKET FOR THE REGISTRANT'S COMMON EQUITY");
+        assert_eq!(sections[4].heading, "MANAGEMENT'S DISCUSSION AND ANALYSIS");
+        assert_eq!(sections[6].heading, "PRINCIPAL ACCOUNTING FEES AND SERVICES");
+        assert!(extract_sections(&headings, FormKind::TenK).is_empty());
+    }
+
+    #[test]
+    fn numbered_contents_keep_inline_and_wrapped_titles_for_an_unnumbered_small_business_report() {
+        let body = BODY.repeat(30);
+        let text = format!(
+            "PART I..........3\nItem 1. Business..........3\nItem 2. Properties..........12\n\
+             PART II..........13\nItem 6. Management's Discussion and Analysis of Financial Condition\n\
+             and Results of Operations..........15\nItem 7. Financial Statements and Supplementary Data..........20\n\
+             PART I\nBUSINESS\n{body}\nPROPERTIES\n{body}\nPART II\n\
+             MANAGEMENT'S DISCUSSION AND ANALYSIS OF FINANCIAL CONDITION AND RESULTS OF OPERATIONS\n{body}\n\
+             FINANCIAL STATEMENTS AND SUPPLEMENTARY DATA\n{body}\nSIGNATURES\n"
+        );
+        let sections = extract_sections(&text, FormKind::TenKsb);
+        assert_eq!(ids(&sections), ["item_1", "item_2", "item_6", "item_7"]);
+        assert!(sections[2].heading.starts_with("MANAGEMENT'S DISCUSSION AND ANALYSIS"));
+    }
+
+    #[test]
+    fn contents_with_unnumbered_titles_and_no_body_produce_no_sections() {
+        let text = "PART I\nItem 1.\tBusiness\t3\nItem 2.\tProperties\t12\nItem 3.\tLegal Proceedings\t13\n\
+                    PART II\nItem 7.\tManagement's Discussion and Analysis\t17\n\
+                    Item 8.\tFinancial Statements and Supplementary Data\t21\n\
+                    PART I\nBUSINESS\nPROPERTIES\nLEGAL PROCEEDINGS\nPART II\n\
+                    MANAGEMENT'S DISCUSSION AND ANALYSIS\nFINANCIAL STATEMENTS AND SUPPLEMENTARY DATA\n";
+        assert!(extract_sections(text, FormKind::TenK).is_empty());
     }
 
     #[test]
