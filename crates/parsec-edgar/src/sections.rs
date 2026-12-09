@@ -4338,6 +4338,14 @@ fn exhibit_cell(text: &str, pos: usize) -> bool {
     [above, below].into_iter().flatten().any(|l| EXHIBIT_NUMBER.is_match(l))
 }
 
+/// A trimmed exhibit number alone or in the first column of a row. HTML
+/// tables separate columns with tabs and older text filings use spaces.
+fn exhibit_entry(line: &str) -> bool {
+    let first = line.split_once('\t').map_or(line, |(cell, _)| cell);
+    let first = first.split_once("  ").map_or(first, |(cell, _)| cell);
+    EXHIBIT_NUMBER.is_match(first.trim_end())
+}
+
 /// Start of the first glossary heading in a section that is not an exhibit's
 /// description in an exhibit list ("99.1" then "Glossary of Terms").
 fn glossary_start(text: &str, start: usize, end: usize) -> Option<usize> {
@@ -5154,6 +5162,12 @@ fn statements_after_items(text: &str, start: usize, body: usize, end: usize, ref
                 && (line.eq_ignore_ascii_case("Consolidated Portfolio of Investments")
                     || line.eq_ignore_ascii_case("Portfolio of Investments"))
                 && !exhibit_cell(text, pos)
+                // The title can also wrap onto its own line in an exhibit
+                // description. Nearby numbered rows still belong to the list.
+                && !lines[i + 1..report]
+                    .iter()
+                    .take_while(|&&(next, _)| next - pos <= SAME_BLOCK)
+                    .any(|&(_, line)| exhibit_entry(line))
         })?;
         // A list can name the same statements without printing their text.
         if lines[report].0 - lines[portfolio].0 <= SAME_BLOCK {
@@ -5222,7 +5236,10 @@ fn statements_transition(text: &str, start: usize, cut: usize) -> usize {
     let before = text[start..cut].lines().rev().filter(|line| !line.trim().is_empty()).take(32);
     for (i, line) in before.enumerate() {
         let trimmed = line.trim();
-        if EXHIBITS_ITEM_PART.is_match(trimmed) || capital_match(&EXHIBITS_INDEX_HEADING, trimmed) {
+        if EXHIBITS_ITEM_PART.is_match(trimmed)
+            || capital_match(&EXHIBITS_INDEX_HEADING, trimmed)
+            || exhibit_entry(trimmed)
+        {
             break;
         }
         if trimmed.eq_ignore_ascii_case("Contents") || trimmed.eq_ignore_ascii_case("Table of Contents") {
@@ -15318,6 +15335,17 @@ Pursuant to ...
         assert_eq!(sections[1].end, text.find(portfolio).unwrap());
         assert!(sections[1].text.ends_with("3    Operating Agreement"));
 
+        let with_reference = text.replace(
+            "3    Operating Agreement\n",
+            &format!(
+                "3    Operating Agreement\n10.1\tPages incorporated by reference, including\n{portfolio}\n\
+                 from the annual report to shareholders.\n10.2   Custody Agreement\n10.3\tTransfer Agency Agreement\n"
+            ),
+        );
+        let sections = extract_sections(&with_reference, FormKind::TenK);
+        assert_eq!(sections[1].end, with_reference.rfind(portfolio).unwrap());
+        assert!(sections[1].text.ends_with("10.3\tTransfer Agency Agreement"));
+
         for incomplete in [
             text.replace("We have audited the accompanying financial statements.", "See our accompanying opinion."),
             text.replace("CONSOLIDATED STATEMENT OF CASH FLOWS", "SUPPLEMENTARY DATA"),
@@ -15376,6 +15404,29 @@ Pursuant to ...
         assert_eq!(ids(&sections), ["item_8", "item_15"]);
         assert_eq!(sections[1].end, text.find(boundary).unwrap());
         assert!(sections[1].text.ends_with("101\tInteractive data files."));
+    }
+
+    #[test]
+    fn exhibit_rows_after_a_statement_notice_stay_in_the_item() {
+        let body = BODY.repeat(30);
+        for row in
+            ["101\tInteractive data files.", "101.INS   Interactive data files.", "101.INS\nInteractive data files."]
+        {
+            let text = format!(
+                "ITEM 8. FINANCIAL STATEMENTS AND SUPPLEMENTARY DATA\nSee the attached statements.\n\
+                 ITEM 15. EXHIBITS AND FINANCIAL STATEMENT SCHEDULES\nExhibit\nNumber\n\
+                 31.1\tCertification.\n32.1\tCertification.\n\
+                 (Financial statements follow on next page)\nContents\n{row}\n\
+                 Report of Independent Auditors\tF-2\nBalance Sheets\tF-3\nStatement of Operations\tF-4\n\
+                 Statement of Cash Flows\tF-5\nREPORT OF INDEPENDENT AUDITORS\n\
+                 We have audited the accompanying balance sheets.\nBALANCE SHEETS\n{body}\n\
+                 STATEMENT OF OPERATIONS\n{body}\nSTATEMENT OF CASH FLOWS\n{body}\nSIGNATURES\n"
+            );
+            let sections = extract_sections(&text, FormKind::TenK);
+            assert_eq!(ids(&sections), ["item_8", "item_15"]);
+            assert!(sections[1].text.contains(row), "Missing {row:?} in {:?}", sections[1].text);
+            assert!(!sections[1].text.contains("We have audited"));
+        }
     }
 
     #[test]
