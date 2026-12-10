@@ -1,3 +1,11 @@
 mcp.pars.ec {
+	@mcp path /mcp /mcp/*
+	encode @mcp gzip {
+		minimum_length 4096
+		match {
+			header Content-Type application/json*
+		}
+	}
+
 	reverse_proxy 127.0.0.1:8787
 }
