@@ -34,11 +34,23 @@ Each approved account can make 60 MCP requests per minute. These transient limit
 
 1. Invite a customer to the pilot and send them the checkout code. Use the same email for their identity-provider account and Stripe checkout.
 2. Confirm an active paid $19 monthly subscription in Stripe. Locate the customer's **OAuth subject** in the identity provider and add that exact value on a line by itself to `/etc/parsec-hosted/access.txt`. Prepare the replacement file privately and rename it into place on the same filesystem. The server applies changes immediately.
-3. Give the customer the URL `https://mcp.pars.ec/mcp` and the instructions for adding a remote MCP server in their client. If their client uses a pre-registered OAuth client, provide the matching public client ID. Ask them to run the Microsoft comparison from `pars.ec/hosted/`.
+3. Give the customer the URL `https://mcp.pars.ec/mcp` and the instructions for adding a remote MCP server in their client. If their client uses a pre-registered OAuth client, provide the matching public client ID. Give them the Microsoft comparison below as their first task.
 4. Check the Stripe subscription list during the pilot. Remove the subject at the end of a canceled subscription or on a refund or payment failure that ends access. Handle billing through the Stripe customer portal or manually.
 
 Start checkout in test mode. Verify payment, manual activation, the cited 10-K comparison, and revocation with a test customer. Open live checkout after these pass. Keep the pilot invite secret in the Pages environment.
 
-## Read a Comparison
+## First Pilot Task
 
-Call `compare_sections` with `{"company":"MSFT","section":"1A"}`. The first page selects the latest two original 10-Ks. To keep the comparison stable, use the returned accessions as `earlier_accession` and `later_accession` along with `next_offset` for later pages. Each side has its original SEC URL and accession. Quote the `text` as returned. If `passage_end` exceeds `end`, call `read_section` with that side's accession and character offset to read the rest of the passage. Suggestions about the significance of the changes come from the client, while Parsec supplies the filing evidence.
+Ask the client to run `what_changed` once and quote the changed wording about Microsoft's datacenter capacity and AI security risks, with links to both SEC filings. Use these arguments.
+
+```json
+{
+  "company": "MSFT",
+  "section": "1A",
+  "earlier_accession": "0000950170-25-100235",
+  "later_accession": "0001193125-26-323660",
+  "focus": ["buildable land", "attack surfaces"]
+}
+```
+
+Read `earlier.url` and `later.url` for the original filings. Each phrase has `before` and `after` lists of changed sentences. Quote their `text` verbatim. For other comparisons, the matched and omitted counts show when a phrase had no matches, unchanged matches, or more quotes than the response could fit. If `passage_end` exceeds `end`, use `read_section` with the matching accession and `end` to continue the quote. Use `compare_sections` to page through all changes without a focus phrase.

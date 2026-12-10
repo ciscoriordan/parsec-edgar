@@ -53,7 +53,8 @@ then get_filing_outline to see its Item sections and their sizes, then read_sect
 Text comes in pages of max_chars characters (default 20,000, about 5,000 tokens); follow next_offset only when \
 you need more. Use read_filing_text for forms without Item sections, and with a search hit's document for \
 exhibits. Use read_tables for a filing's tables (financial statements and others) as rows of cells. \
-Use compare_sections to see changed lines for the same Item in two 10-Ks, with sources for both versions.";
+Use what_changed to check specific wording in the same Item of two 10-Ks in one call, with exact quotes and SEC links. \
+Use compare_sections to browse all changed passages.";
 
 /// Options of `parsec-edgar mcp`.
 #[derive(clap::Args)]
@@ -368,17 +369,58 @@ struct ReadSectionParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct CompareSectionsParams {
+struct ComparisonParams {
     /// Ticker or CIK of a single filer, e.g. MSFT or 789019.
     company: String,
     /// An Item from a 10-K, e.g. 1A (Risk Factors, the default) or 7 (MD&A).
     section: Option<String>,
     /// Older 10-K accession. Supply both accessions or omit both for the latest two original 10-Ks.
     earlier_accession: Option<String>,
-    /// Newer 10-K accession. Use the returned accessions explicitly to pin later pages.
+    /// Newer 10-K accession. Supply both accessions or omit both for the latest two original 10-Ks.
     later_accession: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CompareSectionsParams {
+    #[serde(flatten)]
+    comparison: ComparisonParams,
     /// Index of the first change to return. Use next_offset when more remain.
     offset: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WhatChangedParams {
+    #[serde(flatten)]
+    comparison: ComparisonParams,
+    /// One to four literal phrases likely to appear in both versions, such as "attack surfaces".
+    /// Matching ignores case and whitespace differences. Use at most 120 characters per phrase.
+    #[schemars(length(min = 1, max = 4))]
+    focus: Vec<String>,
+}
+
+struct Comparison {
+    earlier_filing: Filing,
+    earlier_doc: Arc<Doc>,
+    later_filing: Filing,
+    later_doc: Arc<Doc>,
+}
+
+impl Comparison {
+    fn sections(&self, item: Option<&str>) -> Result<(&Section, &Section), String> {
+        let item = item.unwrap_or("1A");
+        Ok((
+            find_section(self.earlier_doc.sections.as_deref().unwrap_or_default(), item)?,
+            find_section(self.later_doc.sections.as_deref().unwrap_or_default(), item)?,
+        ))
+    }
+
+    fn earlier(&self) -> FilingMeta<'_> {
+        FilingMeta::new(&self.earlier_filing, &self.earlier_doc)
+    }
+
+    fn later(&self) -> FilingMeta<'_> {
+        FilingMeta::new(&self.later_filing, &self.later_doc)
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -628,51 +670,45 @@ impl EdgarServer {
         annotations(title = "Compare 10-K sections", read_only_hint = true, open_world_hint = true)
     )]
     async fn compare_sections(&self, Parameters(p): Parameters<CompareSectionsParams>) -> Result<String, String> {
-        let (earlier, later) = match (p.earlier_accession, p.later_accession) {
-            (Some(earlier), Some(later))
-                if !earlier.trim().is_empty() && !later.trim().is_empty() && earlier.trim() != later.trim() =>
-            {
-                (earlier, later)
-            }
-            (None, None) if p.offset.unwrap_or(0) == 0 => {
-                let client = self.client.clone();
-                let company = p.company.clone();
-                let filings = blocking(move || {
-                    client.filings(&company, &list_query(vec!["10-K".into()], None, None, 2)).map_err(explain)
-                })
-                .await?;
-                let [later, earlier, ..] = filings.as_slice() else {
-                    return Err("fewer than two original 10-Ks found; list filings to select two accessions".into());
-                };
-                (earlier.accession_number.clone(), later.accession_number.clone())
-            }
-            _ => return Err("provide two distinct accessions, including for subsequent pages".into()),
-        };
-        let ((earlier_filing, earlier_doc), (later_filing, later_doc)) = tokio::try_join!(
-            self.doc(&p.company, Some(&earlier), None, None),
-            self.doc(&p.company, Some(&later), None, None)
-        )?;
-        if [&earlier_filing, &later_filing].iter().any(|filing| filing.form != "10-K") {
-            return Err("compare_sections takes two original 10-Ks. Use list_filings with form 10-K.".into());
-        }
-        if earlier_filing.filing_date >= later_filing.filing_date {
-            return Err("earlier_accession must have an earlier filing date than later_accession".into());
-        }
+        let offset = p.offset.unwrap_or(0);
+        let (comparison, item) = self.comparison(p.comparison, offset > 0).await?;
         blocking(move || {
-            let item = p.section.as_deref().unwrap_or("1A");
-            let earlier_section = find_section(earlier_doc.sections.as_deref().unwrap_or_default(), item)?;
-            let later_section = find_section(later_doc.sections.as_deref().unwrap_or_default(), item)?;
-            let offset = p.offset.unwrap_or(0);
+            let (earlier_section, later_section) = comparison.sections(item.as_deref())?;
             let page = section_diff::compare(&earlier_section.text, &later_section.text, offset)?;
             Ok(to_json(&serde_json::json!({
                 "section": later_section.id,
                 "title": later_section.title,
-                "earlier": FilingMeta::new(&earlier_filing, &earlier_doc),
-                "later": FilingMeta::new(&later_filing, &later_doc),
+                "earlier": comparison.earlier(),
+                "later": comparison.later(),
                 "offset": offset,
                 "next_offset": page.next_offset,
                 "total_changes": page.total_changes,
                 "changes": page.changes,
+            })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "In one call, compare how one to four phrases are used in the same Item of two original 10-Ks. \
+            Defaults to Item 1A (Risk Factors) of the latest two 10-Ks. Returns exact changed sentence excerpts \
+            grouped by phrase, with SEC URLs for both filings and character offsets. Before and after are lists \
+            of changed matches in each filing. Each side returns up to two excerpts per phrase and reports omitted \
+            matches. If passage_end exceeds end, use read_section for the rest. Use compare_sections for a broad diff.",
+        annotations(title = "What changed in a 10-K?", read_only_hint = true, open_world_hint = true)
+    )]
+    async fn what_changed(&self, Parameters(p): Parameters<WhatChangedParams>) -> Result<String, String> {
+        section_diff::validate_focus(&p.focus)?;
+        let (comparison, item) = self.comparison(p.comparison, false).await?;
+        blocking(move || {
+            let (earlier_section, later_section) = comparison.sections(item.as_deref())?;
+            let changes = section_diff::compare_focus(&earlier_section.text, &later_section.text, p.focus)?;
+            Ok(to_json(&serde_json::json!({
+                "section": later_section.id,
+                "title": later_section.title,
+                "earlier": comparison.earlier(),
+                "later": comparison.later(),
+                "changes": changes,
             })))
         })
         .await
@@ -804,6 +840,44 @@ impl ServerHandler for EdgarServer {
 }
 
 impl EdgarServer {
+    async fn comparison(
+        &self,
+        p: ComparisonParams,
+        require_accessions: bool,
+    ) -> Result<(Comparison, Option<String>), String> {
+        let (earlier, later) = match (p.earlier_accession, p.later_accession) {
+            (Some(earlier), Some(later))
+                if !earlier.trim().is_empty() && !later.trim().is_empty() && earlier.trim() != later.trim() =>
+            {
+                (earlier, later)
+            }
+            (None, None) if !require_accessions => {
+                let client = self.client.clone();
+                let company = p.company.clone();
+                let filings = blocking(move || {
+                    client.filings(&company, &list_query(vec!["10-K".into()], None, None, 2)).map_err(explain)
+                })
+                .await?;
+                let [later, earlier, ..] = filings.as_slice() else {
+                    return Err("fewer than two original 10-Ks found; list filings to select two accessions".into());
+                };
+                (earlier.accession_number.clone(), later.accession_number.clone())
+            }
+            _ => return Err("provide two distinct accessions, including for subsequent pages".into()),
+        };
+        let ((earlier_filing, earlier_doc), (later_filing, later_doc)) = tokio::try_join!(
+            self.doc(&p.company, Some(&earlier), None, None),
+            self.doc(&p.company, Some(&later), None, None)
+        )?;
+        if [&earlier_filing, &later_filing].iter().any(|filing| filing.form != "10-K") {
+            return Err("comparison takes two original 10-Ks. Use list_filings with form 10-K.".into());
+        }
+        if earlier_filing.filing_date >= later_filing.filing_date {
+            return Err("earlier_accession must have an earlier filing date than later_accession".into());
+        }
+        Ok((Comparison { earlier_filing, earlier_doc, later_filing, later_doc }, p.section))
+    }
+
     /// Resolve a filing and load one of its documents (the primary one unless
     /// `document` names another), from the cache when possible.
     async fn doc(
@@ -3064,7 +3138,8 @@ mod tests {
                 "read_filing_text",
                 "read_section",
                 "read_tables",
-                "search_full_text"
+                "search_full_text",
+                "what_changed",
             ]
         );
     }

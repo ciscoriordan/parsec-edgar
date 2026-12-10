@@ -1,8 +1,7 @@
 //! Tests of `parsec-edgar mcp` driven over stdio and HTTP with JSON-RPC.
 //!
-//! The offline tests make no SEC requests. `stdio_end_to_end` calls every tool
-//! against live SEC data, so it needs the network and PARSEC_EDGAR_USER_AGENT
-//! and is ignored by default:
+//! The offline tests make no SEC requests. The ignored tests call tools
+//! against SEC data and need the network and PARSEC_EDGAR_USER_AGENT:
 //!
 //! ```sh
 //! PARSEC_EDGAR_USER_AGENT="Example Corp admin@example.com" \
@@ -19,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const TOOLS: [&str; 8] = [
+const TOOLS: [&str; 9] = [
     "compare_sections",
     "find_company",
     "get_filing_outline",
@@ -28,6 +27,7 @@ const TOOLS: [&str; 8] = [
     "read_section",
     "read_tables",
     "search_full_text",
+    "what_changed",
 ];
 
 fn initialize_params() -> Value {
@@ -181,6 +181,11 @@ fn check_tools(list: &Value) {
     assert!(description.contains("tables_outside_items") && description.contains("next_char"), "{description}");
     let outline = tools.iter().find(|t| t["name"] == "get_filing_outline").unwrap();
     assert!(outline["description"].as_str().unwrap().contains("tables_outside_items"));
+    let what_changed = tools.iter().find(|t| t["name"] == "what_changed").unwrap();
+    let schema = &what_changed["inputSchema"];
+    assert_eq!(schema["properties"]["focus"]["maxItems"], 4);
+    let required = schema["required"].as_array().unwrap();
+    assert!(required.contains(&json!("company")) && required.contains(&json!("focus")));
 }
 
 /// Protocol and argument errors over stdio. These calls fail before any SEC request.
@@ -190,6 +195,14 @@ fn stdio_protocol_offline() {
     check_initialize(&s.request("initialize", initialize_params()));
     s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
     check_tools(&s.request("tools/list", json!({})));
+
+    let (is_error, msg) = s.call("what_changed", json!({ "company": "MSFT", "focus": [" "] }));
+    assert!(is_error && msg.contains("nonblank phrases"), "{msg}");
+    let (is_error, msg) = s.call(
+        "what_changed",
+        json!({ "company": "MSFT", "focus": ["buildable land"], "earlier_accession": "0000950170-25-100235" }),
+    );
+    assert!(is_error && msg.contains("two distinct accessions"), "{msg}");
 
     let (is_error, msg) = s.call("read_section", json!({ "company": "AAPL" }));
     assert!(is_error && msg.contains("section"), "{msg}");
@@ -324,6 +337,59 @@ fn http_protocol_offline() {
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+#[ignore = "needs network access and PARSEC_EDGAR_USER_AGENT"]
+fn microsoft_what_changed_quotes_both_edits_in_one_call() {
+    let mut s = Server::start_live();
+    check_initialize(&s.request("initialize", initialize_params()));
+    s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let answer: Value = serde_json::from_str(&s.ok(
+        "what_changed",
+        json!({
+            "company": "MSFT",
+            "section": "1A",
+            "earlier_accession": "0000950170-25-100235",
+            "later_accession": "0001193125-26-323660",
+            "focus": ["buildable land", "attack surfaces"]
+        }),
+    ))
+    .unwrap();
+    assert_eq!(answer["section"], "item_1a");
+    assert_eq!(
+        answer["earlier"]["url"],
+        "https://www.sec.gov/Archives/edgar/data/789019/000095017025100235/msft-20250630.htm"
+    );
+    assert_eq!(
+        answer["later"]["url"],
+        "https://www.sec.gov/Archives/edgar/data/789019/000119312526323660/msft-20260630.htm"
+    );
+    let changes = answer["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{answer}");
+    for (change, (phrase, before, after)) in changes.iter().zip([
+        (
+            "buildable land",
+            "Our datacenters depend on the availability of permitted and buildable land, predictable energy, \
+             networking supplies, and servers, including graphics processing units and other components.",
+            "Our infrastructure capacity depends on the availability of permitted and buildable land, predictable \
+             and affordable energy, networking supplies, and servers, including graphics processing units and other components.",
+        ),
+        (
+            "attack surfaces",
+            "Increasing use of generative AI models in our internal systems may create new attack surfaces or methods for adversaries.",
+            "Increasing use of AI, including models, algorithms, copilots, and autonomous or semi-autonomous agents, \
+             in our internal or third-party systems may create new attack surfaces or methods for adversaries.",
+        ),
+    ]) {
+        assert_eq!(change["phrase"], phrase);
+        for (side, expected) in [("before", before), ("after", after)] {
+            let quotes = change[side].as_array().unwrap();
+            assert_eq!(quotes.len(), 1, "{change}");
+            assert_eq!(quotes[0]["text"], expected);
+            assert_eq!(quotes[0]["end"], quotes[0]["passage_end"]);
+        }
+    }
 }
 
 #[test]

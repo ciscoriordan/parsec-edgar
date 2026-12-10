@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use serde::Serialize;
 use similar::{Algorithm, DiffTag, capture_diff_slices};
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_BYTES: usize = 1_000_000;
 const MAX_LINES: usize = 8_000;
 const CHANGES_PER_PAGE: usize = 4;
 const MAX_QUOTE_CHARS: usize = 2_000;
+const QUOTES_PER_SIDE: usize = 2;
 
 #[derive(Serialize)]
 pub struct Change {
@@ -23,6 +26,19 @@ struct Quote {
     end: usize,
     /// End of this changed passage. If greater than end, this quote is an excerpt.
     passage_end: usize,
+}
+
+impl Quote {
+    fn new(passage: &str, offset: usize) -> Self {
+        let cut = passage.char_indices().nth(MAX_QUOTE_CHARS).map_or(passage.len(), |(byte, _)| byte);
+        let text = &passage[..cut];
+        Self {
+            text: text.to_owned(),
+            offset,
+            end: offset + text.chars().count(),
+            passage_end: offset + passage.chars().count(),
+        }
+    }
 }
 
 pub struct DiffPage {
@@ -70,14 +86,7 @@ impl<'a> Lines<'a> {
         let (start_byte, offset) = self.positions[range.start];
         let (end_byte, _) = self.positions[range.end];
         let passage = self.source[start_byte..end_byte].trim_end();
-        let cut = passage.char_indices().nth(MAX_QUOTE_CHARS).map_or(passage.len(), |(byte, _)| byte);
-        let text = &passage[..cut];
-        Some(Quote {
-            text: text.to_owned(),
-            offset,
-            end: offset + text.chars().count(),
-            passage_end: offset + passage.chars().count(),
-        })
+        Some(Quote::new(passage, offset))
     }
 }
 
@@ -107,6 +116,96 @@ pub fn compare(before: &str, after: &str, offset: usize) -> Result<DiffPage, Str
         .collect();
     let end = offset + changes.len();
     Ok(DiffPage { changes, total_changes, next_offset: (end < total_changes).then_some(end) })
+}
+
+#[derive(Serialize)]
+pub struct FocusChange {
+    phrase: String,
+    before: Vec<Quote>,
+    after: Vec<Quote>,
+    before_matches: usize,
+    after_matches: usize,
+    omitted_before: usize,
+    omitted_after: usize,
+}
+
+struct Sentence<'a> {
+    text: &'a str,
+    offset: usize,
+    key: String,
+    lowercase_key: String,
+}
+
+fn sentences(source: &str) -> Vec<Sentence<'_>> {
+    let mut offset = 0;
+    let mut sentences = Vec::new();
+    for span in source.split_sentence_bounds() {
+        let text = span.trim();
+        if !text.is_empty() {
+            let key = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let lowercase_key = key.to_lowercase();
+            let leading_chars = span[..span.len() - span.trim_start().len()].chars().count();
+            sentences.push(Sentence { text, offset: offset + leading_chars, key, lowercase_key });
+        }
+        offset += span.chars().count();
+    }
+    sentences
+}
+
+pub fn validate_focus(phrases: &[String]) -> Result<(), String> {
+    if !(1..=4).contains(&phrases.len()) || phrases.iter().any(|p| p.trim().is_empty() || p.chars().count() > 120) {
+        return Err("focus needs one to four nonblank phrases of at most 120 characters each".into());
+    }
+    Ok(())
+}
+
+/// Compare sentences that contain each phrase. Cancel unchanged matches even
+/// if they moved within the Item, keeping counts for repeated sentences.
+pub fn compare_focus(before: &str, after: &str, phrases: Vec<String>) -> Result<Vec<FocusChange>, String> {
+    if before.len().max(after.len()) > MAX_BYTES {
+        return Err("this section is too large to compare; read the two sections individually".into());
+    }
+    let before = sentences(before);
+    let after = sentences(after);
+    Ok(phrases
+        .into_iter()
+        .map(|phrase| {
+            let key = phrase.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            let before_matches: Vec<_> = before.iter().filter(|s| s.lowercase_key.contains(&key)).collect();
+            let after_matches: Vec<_> = after.iter().filter(|s| s.lowercase_key.contains(&key)).collect();
+            let (before, omitted_before) = changed_quotes(&before_matches, &after_matches);
+            let (after, omitted_after) = changed_quotes(&after_matches, &before_matches);
+            FocusChange {
+                phrase,
+                before,
+                after,
+                before_matches: before_matches.len(),
+                after_matches: after_matches.len(),
+                omitted_before,
+                omitted_after,
+            }
+        })
+        .collect())
+}
+
+fn changed_quotes(matches: &[&Sentence<'_>], other_matches: &[&Sentence<'_>]) -> (Vec<Quote>, usize) {
+    let mut unchanged = HashMap::<&str, usize>::new();
+    for sentence in other_matches {
+        *unchanged.entry(&sentence.key).or_default() += 1;
+    }
+    let mut quotes = Vec::new();
+    let mut omitted = 0;
+    for sentence in matches {
+        let remaining = unchanged.entry(&sentence.key).or_default();
+        if *remaining > 0 {
+            *remaining -= 1;
+        } else if quotes.len() < QUOTES_PER_SIDE {
+            quotes.push(Quote::new(sentence.text, sentence.offset));
+        } else {
+            omitted += 1;
+        }
+    }
+    (quotes, omitted)
 }
 
 #[cfg(test)]
@@ -146,5 +245,48 @@ mod tests {
         let quote = last.changes[0].after.as_ref().unwrap();
         assert_eq!(quote.text.chars().count(), MAX_QUOTE_CHARS);
         assert_eq!(quote.passage_end, quote.end + 1);
+    }
+
+    #[test]
+    fn finds_focused_changes_beyond_the_line_excerpt() {
+        let before =
+            "Résumé. The shared policy applies. Old datacenters need buildable land. Old AI adds attack surfaces.";
+        let after = format!(
+            "{} Updated infrastructure needs buildable land. The shared policy applies. New AI adds attack surfaces.",
+            "Other text. ".repeat(MAX_QUOTE_CHARS)
+        );
+        let edits = compare_focus(
+            before,
+            &after,
+            vec![" BUILDABLE   LAND ".into(), "attack surfaces".into(), "shared policy".into(), "tariffs".into()],
+        )
+        .unwrap();
+        assert_eq!(edits[0].before[0].text, "Old datacenters need buildable land.");
+        assert_eq!(edits[0].after[0].text, "Updated infrastructure needs buildable land.");
+        assert_eq!(edits[1].before[0].text, "Old AI adds attack surfaces.");
+        assert_eq!(edits[1].after[0].text, "New AI adds attack surfaces.");
+        assert!(edits[1].after[0].offset > MAX_QUOTE_CHARS);
+        for (source, quote) in [(before, &edits[0].before[0]), (&after, &edits[1].after[0])] {
+            assert_eq!(
+                quote.text,
+                source.chars().skip(quote.offset).take(quote.end - quote.offset).collect::<String>()
+            );
+        }
+        assert_eq!((edits[2].before_matches, edits[2].after_matches), (1, 1));
+        assert!(edits[2].before.is_empty() && edits[2].after.is_empty());
+        assert_eq!((edits[3].before_matches, edits[3].after_matches), (0, 0));
+    }
+
+    #[test]
+    fn counts_omitted_matches_and_repeated_sentences() {
+        let before = "Risks persist. Risks persist. Risks spread. Risks grow.";
+        let after = "Risks persist.";
+        let edits = compare_focus(before, after, vec!["risks".into()]).unwrap();
+        let edit = &edits[0];
+        assert_eq!(edit.before[0].text, "Risks persist.");
+        assert_eq!(edit.before[0].offset, "Risks persist. ".len());
+        assert_eq!(edit.before[1].text, "Risks spread.");
+        assert_eq!(edit.omitted_before, 1);
+        assert!(edit.after.is_empty());
     }
 }

@@ -26,3 +26,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-std"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
 similar = { version = "2.7", default-features = false }
+unicode-segmentation = "1.14"
