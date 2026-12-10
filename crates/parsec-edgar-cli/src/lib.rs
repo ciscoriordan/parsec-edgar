@@ -2,7 +2,9 @@
 //! `parsec-edgar` command installed by the Python package both call [`run_from`].
 
 mod crawl;
+mod hosted;
 mod mcp;
+mod section_diff;
 
 use std::ffi::OsString;
 use std::io::Write;

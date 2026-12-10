@@ -25,7 +25,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::OnceCell;
 
-use crate::find_section;
+use crate::{find_section, hosted, section_diff};
 
 const DEFAULT_MAX_CHARS: usize = 20_000;
 const MAX_MAX_CHARS: usize = 100_000;
@@ -52,7 +52,9 @@ Typical flow: find_company (or use a ticker directly), then list_filings or sear
 then get_filing_outline to see its Item sections and their sizes, then read_section for only the parts you need. \
 Text comes in pages of max_chars characters (default 20,000, about 5,000 tokens); follow next_offset only when \
 you need more. Use read_filing_text for forms without Item sections, and with a search hit's document for \
-exhibits. Use read_tables for a filing's tables (financial statements and others) as rows of cells.";
+exhibits. Use read_tables for a filing's tables (financial statements and others) as rows of cells. \
+Use what_changed to check specific wording in the same Item of two 10-Ks in one call, with exact quotes and SEC links. \
+Use compare_sections to browse all changed passages.";
 
 /// Options of `parsec-edgar mcp`.
 #[derive(clap::Args)]
@@ -68,6 +70,9 @@ pub struct McpArgs {
     /// (add :* for any port). Repeat for several.
     #[arg(long = "allow-origin", value_name = "ORIGIN", requires = "http")]
     allow_origins: Vec<String>,
+    /// Require OAuth and a pilot subscription for HTTP requests. See deploy/hosted/README.md.
+    #[arg(long, requires = "http")]
+    hosted: bool,
 }
 
 /// Run the server until the client disconnects (stdio) or Ctrl-C (HTTP).
@@ -83,7 +88,7 @@ pub fn serve(client: Client, args: McpArgs) -> Result<(), Error> {
                     .map_err(|e| Error::Invalid(format!("MCP initialization failed: {e}")))?;
                 running.waiting().await.map_err(|e| Error::Invalid(format!("MCP server stopped: {e}")))?;
             }
-            Some(addr) => serve_http(server, addr, &args.allow_hosts, &args.allow_origins).await?,
+            Some(addr) => serve_http(server, addr, &args.allow_hosts, &args.allow_origins, args.hosted).await?,
         }
         Ok(())
     })
@@ -161,18 +166,28 @@ async fn serve_http(
     addr: SocketAddr,
     allow_hosts: &[String],
     allow_origins: &[String],
+    hosted: bool,
 ) -> Result<(), Error> {
     for origin in allow_origins {
         check_origin(origin)?;
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let access = http_access(listener.local_addr()?, allow_hosts, allow_origins);
-    let config =
+    let mut config =
         StreamableHttpServerConfig::default().with_allowed_hosts(access.hosts).with_allowed_origins(access.origins);
+    let pilot = if hosted {
+        config = config.with_legacy_session_mode(false).with_json_response(true).with_max_request_body_bytes(65_536);
+        Some(hosted::Pilot::from_env().await?)
+    } else {
+        None
+    };
     let cancel = config.cancellation_token.clone();
     let service =
         StreamableHttpService::new(move || Ok(server.clone()), Arc::new(LocalSessionManager::default()), config);
-    let router = axum::Router::new().nest_service("/mcp", service);
+    let mut router = axum::Router::new().nest_service("/mcp", service);
+    if let Some(pilot) = pilot {
+        router = pilot.protect(router);
+    }
     eprintln!("parsec-edgar MCP server listening on {}", access.url);
     if let Some(note) = access.note {
         eprintln!("{note}");
@@ -351,6 +366,61 @@ struct ReadSectionParams {
     offset: Option<usize>,
     /// Maximum characters to return (default 20000, at most 100000).
     max_chars: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ComparisonParams {
+    /// Ticker or CIK of a single filer, e.g. MSFT or 789019.
+    company: String,
+    /// An Item from a 10-K, e.g. 1A (Risk Factors, the default) or 7 (MD&A).
+    section: Option<String>,
+    /// Older 10-K accession. Supply both accessions or omit both for the latest two original 10-Ks.
+    earlier_accession: Option<String>,
+    /// Newer 10-K accession. Supply both accessions or omit both for the latest two original 10-Ks.
+    later_accession: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CompareSectionsParams {
+    #[serde(flatten)]
+    comparison: ComparisonParams,
+    /// Index of the first change to return. Use next_offset when more remain.
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WhatChangedParams {
+    #[serde(flatten)]
+    comparison: ComparisonParams,
+    /// One to four literal phrases likely to appear in both versions, such as "attack surfaces".
+    /// Matching ignores case and whitespace differences. Use at most 120 characters per phrase.
+    #[schemars(length(min = 1, max = 4))]
+    focus: Vec<String>,
+}
+
+struct Comparison {
+    earlier_filing: Filing,
+    earlier_doc: Arc<Doc>,
+    later_filing: Filing,
+    later_doc: Arc<Doc>,
+}
+
+impl Comparison {
+    fn sections(&self, item: Option<&str>) -> Result<(&Section, &Section), String> {
+        let item = item.unwrap_or("1A");
+        Ok((
+            find_section(self.earlier_doc.sections.as_deref().unwrap_or_default(), item)?,
+            find_section(self.later_doc.sections.as_deref().unwrap_or_default(), item)?,
+        ))
+    }
+
+    fn earlier(&self) -> FilingMeta<'_> {
+        FilingMeta::new(&self.earlier_filing, &self.earlier_doc)
+    }
+
+    fn later(&self) -> FilingMeta<'_> {
+        FilingMeta::new(&self.later_filing, &self.later_doc)
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -594,6 +664,57 @@ impl EdgarServer {
     }
 
     #[tool(
+        description = "Compare the same Item of two 10-Ks from one company. Defaults to Item 1A (Risk Factors) \
+            of the latest two original 10-Ks. Returns added and removed text with source URLs and character offsets. \
+            Quote only the returned excerpts. When next_offset is set, use it and both returned accessions to continue.",
+        annotations(title = "Compare 10-K sections", read_only_hint = true, open_world_hint = true)
+    )]
+    async fn compare_sections(&self, Parameters(p): Parameters<CompareSectionsParams>) -> Result<String, String> {
+        let offset = p.offset.unwrap_or(0);
+        let (comparison, item) = self.comparison(p.comparison, offset > 0).await?;
+        blocking(move || {
+            let (earlier_section, later_section) = comparison.sections(item.as_deref())?;
+            let page = section_diff::compare(&earlier_section.text, &later_section.text, offset)?;
+            Ok(to_json(&serde_json::json!({
+                "section": later_section.id,
+                "title": later_section.title,
+                "earlier": comparison.earlier(),
+                "later": comparison.later(),
+                "offset": offset,
+                "next_offset": page.next_offset,
+                "total_changes": page.total_changes,
+                "changes": page.changes,
+            })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "In one call, compare how one to four phrases are used in the same Item of two original 10-Ks. \
+            Defaults to Item 1A (Risk Factors) of the latest two 10-Ks. Returns exact changed sentence excerpts \
+            grouped by phrase, with SEC URLs for both filings and character offsets. Before and after are lists \
+            of changed matches in each filing. Each side returns up to two excerpts per phrase and reports omitted \
+            matches. If passage_end exceeds end, use read_section for the rest. Use compare_sections for a broad diff.",
+        annotations(title = "What changed in a 10-K?", read_only_hint = true, open_world_hint = true)
+    )]
+    async fn what_changed(&self, Parameters(p): Parameters<WhatChangedParams>) -> Result<String, String> {
+        section_diff::validate_focus(&p.focus)?;
+        let (comparison, item) = self.comparison(p.comparison, false).await?;
+        blocking(move || {
+            let (earlier_section, later_section) = comparison.sections(item.as_deref())?;
+            let changes = section_diff::compare_focus(&earlier_section.text, &later_section.text, p.focus)?;
+            Ok(to_json(&serde_json::json!({
+                "section": later_section.id,
+                "title": later_section.title,
+                "earlier": comparison.earlier(),
+                "later": comparison.later(),
+                "changes": changes,
+            })))
+        })
+        .await
+    }
+
+    #[tool(
         description = "Read the full clean text of a filing's primary document, or of one exhibit given as \
             document, in pages: a JSON header line, then up to max_chars characters starting at offset, with \
             next_offset set when more remains. Use it for forms without Item sections (S-1, DEF 14A, 20-F, 6-K, \
@@ -719,6 +840,44 @@ impl ServerHandler for EdgarServer {
 }
 
 impl EdgarServer {
+    async fn comparison(
+        &self,
+        p: ComparisonParams,
+        require_accessions: bool,
+    ) -> Result<(Comparison, Option<String>), String> {
+        let (earlier, later) = match (p.earlier_accession, p.later_accession) {
+            (Some(earlier), Some(later))
+                if !earlier.trim().is_empty() && !later.trim().is_empty() && earlier.trim() != later.trim() =>
+            {
+                (earlier, later)
+            }
+            (None, None) if !require_accessions => {
+                let client = self.client.clone();
+                let company = p.company.clone();
+                let filings = blocking(move || {
+                    client.filings(&company, &list_query(vec!["10-K".into()], None, None, 2)).map_err(explain)
+                })
+                .await?;
+                let [later, earlier, ..] = filings.as_slice() else {
+                    return Err("fewer than two original 10-Ks found; list filings to select two accessions".into());
+                };
+                (earlier.accession_number.clone(), later.accession_number.clone())
+            }
+            _ => return Err("provide two distinct accessions, including for subsequent pages".into()),
+        };
+        let ((earlier_filing, earlier_doc), (later_filing, later_doc)) = tokio::try_join!(
+            self.doc(&p.company, Some(&earlier), None, None),
+            self.doc(&p.company, Some(&later), None, None)
+        )?;
+        if [&earlier_filing, &later_filing].iter().any(|filing| filing.form != "10-K") {
+            return Err("comparison takes two original 10-Ks. Use list_filings with form 10-K.".into());
+        }
+        if earlier_filing.filing_date >= later_filing.filing_date {
+            return Err("earlier_accession must have an earlier filing date than later_accession".into());
+        }
+        Ok((Comparison { earlier_filing, earlier_doc, later_filing, later_doc }, p.section))
+    }
+
     /// Resolve a filing and load one of its documents (the primary one unless
     /// `document` names another), from the cache when possible.
     async fn doc(
@@ -2972,13 +3131,15 @@ mod tests {
         assert_eq!(
             names,
             [
+                "compare_sections",
                 "find_company",
                 "get_filing_outline",
                 "list_filings",
                 "read_filing_text",
                 "read_section",
                 "read_tables",
-                "search_full_text"
+                "search_full_text",
+                "what_changed",
             ]
         );
     }
