@@ -63,6 +63,7 @@ Archive documents (filings, their index pages and finished quarters of the full 
 | `list_filings` | Compact rows (accession, form, filing date, period, 8-K Items), filtered by form and filing date |
 | `get_filing_outline` | Filing metadata, total length, number of tables, and the Item sections' ids, titles, character counts and table counts, without the text; also how many tables are in no Item section (before the first Item, between two Items or after the last) and the index of the first of them |
 | `read_section` | One Item section as clean text, `max_chars` characters at a time (default 20,000), with `next_offset` while more remains |
+| `compare_sections` | Added, removed or rewritten passages in the same Item across two original 10-Ks, with both SEC source URLs and character offsets |
 | `read_filing_text` | The whole primary document the same way, for forms without Item sections (S-1, DEF 14A, 20-F, ...), or one exhibit named by `document` |
 | `read_tables` | The [tables](#tables) of a filing, of one Item section or of one exhibit as rows of cells, each with its section, its character offset and the short line just above it (often its title or units), `max_chars` characters of JSON at a time |
 | `search_full_text` | SEC full-text search hits since 2001: company, CIK, form, filing date, accession and document URL, plus the exhibit type and file name (`document`) when the match is in an exhibit |
@@ -111,6 +112,8 @@ claude mcp add --transport http parsec-edgar http://127.0.0.1:8080/mcp
 ```
 
 The HTTP server accepts only requests addressed to `localhost`, `127.0.0.1`, `::1` or the address it listens on, which blocks DNS rebinding from web pages. With `--http 0.0.0.0:8080` it listens on every interface but still accepts only the loopback names, so give the names other machines use with `--allow-host`; behind a reverse proxy, add the public name the same way (`--allow-host mcp.example.com`). Requests from web pages must also carry a local `Origin` (`http://localhost` or `http://127.0.0.1` on any port) or one given with `--allow-origin https://app.example.com`. Native clients send no `Origin` and are not affected. The server has no authentication of its own, so do not expose it directly to the internet.
+
+For the hosted pilot, [run Parsec with `--hosted`](deploy/hosted/README.md) behind HTTPS. Hosted mode validates OAuth access tokens and checks the account's pilot entitlement on every request.
 
 ### Testing
 

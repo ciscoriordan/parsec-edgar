@@ -1,0 +1,21 @@
+[Unit]
+Description=Parsec Hosted SEC EDGAR MCP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=parsec-hosted
+Group=parsec-hosted
+EnvironmentFile=/etc/parsec-hosted/server.env
+StateDirectory=parsec-hosted
+ExecStart=/usr/local/bin/parsec-edgar --rps 5 --cache-dir /var/lib/parsec-hosted mcp --hosted --http 127.0.0.1:8787 --allow-host mcp.pars.ec
+KillSignal=SIGINT
+Restart=on-failure
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
