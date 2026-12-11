@@ -1,3 +1,5 @@
+//! Verbatim comparisons of cleaned sections, with offsets into each version.
+
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -13,19 +15,19 @@ const QUOTES_PER_SIDE: usize = 2;
 
 #[derive(Serialize)]
 pub struct Change {
-    kind: &'static str,
-    before: Option<Quote>,
-    after: Option<Quote>,
+    pub kind: &'static str,
+    pub before: Option<Quote>,
+    pub after: Option<Quote>,
 }
 
 #[derive(Serialize)]
-struct Quote {
-    text: String,
+pub struct Quote {
+    pub text: String,
     /// Character offsets within the Item, as accepted by read_section.
-    offset: usize,
-    end: usize,
+    pub offset: usize,
+    pub end: usize,
     /// End of this changed passage. If greater than end, this quote is an excerpt.
-    passage_end: usize,
+    pub passage_end: usize,
 }
 
 impl Quote {
@@ -120,13 +122,13 @@ pub fn compare(before: &str, after: &str, offset: usize) -> Result<DiffPage, Str
 
 #[derive(Serialize)]
 pub struct FocusChange {
-    phrase: String,
-    before: Vec<Quote>,
-    after: Vec<Quote>,
-    before_matches: usize,
-    after_matches: usize,
-    omitted_before: usize,
-    omitted_after: usize,
+    pub phrase: String,
+    pub before: Vec<Quote>,
+    pub after: Vec<Quote>,
+    pub before_matches: usize,
+    pub after_matches: usize,
+    pub omitted_before: usize,
+    pub omitted_after: usize,
 }
 
 struct Sentence<'a> {

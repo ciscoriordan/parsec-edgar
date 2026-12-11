@@ -4,7 +4,6 @@
 mod crawl;
 mod hosted;
 mod mcp;
-mod section_diff;
 
 use std::ffi::OsString;
 use std::io::Write;

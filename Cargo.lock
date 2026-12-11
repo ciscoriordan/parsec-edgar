@@ -1212,7 +1212,9 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "similar",
  "thiserror",
+ "unicode-segmentation",
  "ureq",
 ]
 
@@ -1239,9 +1241,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "similar",
  "tokio",
- "unicode-segmentation",
 ]
 
 [[package]]

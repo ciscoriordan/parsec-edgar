@@ -10,6 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use parsec_edgar::comparison as section_diff;
 use parsec_edgar::{
     Client, Company, Error, FULL_TEXT_MAX_RESULTS, FULL_TEXT_PAGE_SIZE, Filing, FilingQuery, FormKind, FullTextHit,
     FullTextQuery, FullTextResults, Section, Table, document_is_html, document_to_text_and_tables,
@@ -25,7 +26,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::OnceCell;
 
-use crate::{find_section, hosted, section_diff};
+use crate::{find_section, hosted};
 
 const DEFAULT_MAX_CHARS: usize = 20_000;
 const MAX_MAX_CHARS: usize = 100_000;

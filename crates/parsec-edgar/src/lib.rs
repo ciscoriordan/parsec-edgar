@@ -22,6 +22,7 @@
 
 mod client;
 mod company;
+pub mod comparison;
 mod crawl;
 mod efts;
 mod encoding;
